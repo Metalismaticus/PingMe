@@ -1,4 +1,4 @@
-﻿using Vintagestory.API.Client;
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using System;
 using System.Collections.Generic;
@@ -21,14 +21,20 @@ namespace PingMe
 
         public ToastManager(ICoreClientAPI capi, PingmeConfig config)
         {
-            this.capi = capi;
-            this.config = config;
+            this.capi = capi ?? throw new ArgumentNullException(nameof(capi));
+            this.config = config ?? throw new ArgumentNullException(nameof(config));
         }
 
         public void Enqueue(string title, string desc)
         {
-            queue.Enqueue((title, desc, null, false));
+            queue.Enqueue((title, desc, string.Empty, false));
             TrySpawn();
+        }
+
+        public void EnqueueItemNotification(string title, string desc)
+        {
+            queue.Enqueue((title, desc, string.Empty, false));
+            TrySpawnItemNotification();
         }
 
         public void EnqueueChat(string title, string author, string body)
@@ -76,18 +82,48 @@ namespace PingMe
             }
         }
 
+        void TrySpawnItemNotification()
+        {
+            while (active.Count < MaxActive && queue.Count > 0)
+            {
+                var (title, desc, author, isChat) = queue.Dequeue();
+
+                for (int i = 0; i < active.Count; i++)
+                {
+                    float y = MarginY + (i + 1) * (PanelH + GapY);
+                    active[i].SetBaseY(y);
+                }
+
+                float myY = MarginY;
+                float stayMs = (config?.ToastStaySeconds > 0 ? config.ToastStaySeconds : 3.8f) * 1000f;
+
+                var hud = new ToastHud(capi, title, desc, myY, author, isChat, stayMs);
+                hud.ClosedCallback = () =>
+                {
+                    active.Remove(hud);
+                    Reflow();
+                    TrySpawnItemNotification();
+                };
+
+                active.Insert(0, hud);
+                hud.TryOpen();
+
+                // No sound for item notifications
+            }
+        }
+
         void TryPlayNotifySound()
         {
             double now = capi.InWorldEllapsedMilliseconds;
-            if (now - lastSoundAtMs < 150) return; // простая защита от лавины в один тик
+            if (now - lastSoundAtMs < 150) return;
             lastSoundAtMs = now;
 
             bool played =
                 PlayOnce(new AssetLocation("pingme", "sounds/ui/bells")) ||
-                PlayOnce(new AssetLocation("game",   "sounds/notify2"));
+                PlayOnce(new AssetLocation("game", "sounds/notify2"));
 
             if (!played)
-                capi.Logger.Debug("[PingMe] Звук уведомления не проигран (asset не найден/не готов)");
+                capi.Logger.Debug("[PingMe] Notification sound not played (asset not found/not ready)");
         }
 
         bool PlayOnce(AssetLocation loc)
@@ -109,7 +145,14 @@ namespace PingMe
                 int ms = (int)Math.Max(300, s.SoundLengthSeconds * 1000f + 150f);
                 capi.Event.RegisterCallback(dt =>
                 {
-                    try { if (!s.IsDisposed) { if (s.IsPlaying) s.Stop(); s.Dispose(); } }
+                    try
+                    {
+                        if (s != null && !s.IsDisposed)
+                        {
+                            if (s.IsPlaying) s.Stop();
+                            s.Dispose();
+                        }
+                    }
                     catch { /* no-op */ }
                 }, ms);
 
@@ -119,6 +162,21 @@ namespace PingMe
             {
                 return false;
             }
+        }
+
+        public void Dispose()
+        {
+            // Close all active toasts
+            foreach (var toast in active.ToArray())
+            {
+                try
+                {
+                    toast.TryClose();
+                }
+                catch { /* no-op */ }
+            }
+            active.Clear();
+            queue.Clear();
         }
     }
 
@@ -137,14 +195,18 @@ namespace PingMe
 
         float baseY;
         float startY;
-        public Action ClosedCallback;
+        float enterTargetY;
+        bool isAnimating;
+        public Action? ClosedCallback;
 
         public ToastHud(ICoreClientAPI capi, string title, string desc, float baseY, string author, bool isChat, float stayMs)
             : base(capi)
         {
             this.baseY = baseY;
             this.startY = baseY - 10f;
+            this.enterTargetY = baseY;
             this.stayMs = stayMs <= 0 ? 3800f : stayMs;
+            this.isAnimating = true;
 
             string uid = Guid.NewGuid().ToString("N");
 
@@ -152,14 +214,14 @@ namespace PingMe
                 .WithAlignment(EnumDialogArea.LeftTop)
                 .WithFixedAlignmentOffset(MarginX, startY);
 
-            var titleFont  = CairoFont.WhiteSmallText(); titleFont.UnscaledFontsize  = 22;
-            var descFont   = CairoFont.WhiteSmallText(); descFont.UnscaledFontsize   = 18;
+            var titleFont = CairoFont.WhiteSmallText(); titleFont.UnscaledFontsize = 22;
+            var descFont = CairoFont.WhiteSmallText(); descFont.UnscaledFontsize = 18;
             var authorFont = CairoFont.WhiteSmallText(); authorFont.UnscaledFontsize = 18;
             authorFont.Color = new double[] { 1.0, 0.25, 0.25, 1.0 };
 
-            var tExt = titleFont.GetTextExtents(title ?? "");
-            float tW = (float)tExt.Width;
-            float tH = (float)tExt.Height;
+            var tW = (float)GetTextWidth(titleFont, title ?? "");
+            var tExtHeight = GetTextHeight(titleFont, title ?? "");
+            float tH = (float)tExtHeight;
             float titleX = (PanelW - tW) / 2f;
             float titleY = 10f;
             var tbTitle = ElementBounds.Fixed(titleX, titleY, tW + 2f, tH + 2f);
@@ -173,16 +235,15 @@ namespace PingMe
 
             if (isChat && !string.IsNullOrEmpty(author))
             {
-                var aExt = authorFont.GetTextExtents(author);
-                float aW = (float)aExt.Width;
-                float aH = (float)aExt.Height;
+                float aW = (float)GetTextWidth(authorFont, author);
+                float aH = (float)GetTextHeight(authorFont, author);
 
                 var tbAuthor = ElementBounds.Fixed(16f, curY, aW + 2f, aH + 2f);
                 comp.AddStaticText(author, authorFont, tbAuthor);
 
                 float bodyX = 16f + aW + 8f;
                 float bodyW = PanelW - bodyX - 16f;
-                string bodyClamped = TwoLines(descFont, desc ?? "", bodyW);
+                string bodyClamped = TwoLines(descFont, desc ?? string.Empty, bodyW);
                 var tbBody = ElementBounds.Fixed(bodyX, curY, bodyW, PanelH - curY - 10f);
                 if (!string.IsNullOrEmpty(bodyClamped))
                     comp.AddStaticText(bodyClamped, descFont, tbBody);
@@ -190,7 +251,7 @@ namespace PingMe
             else
             {
                 float descW = PanelW - 32f;
-                string descClamped = string.IsNullOrEmpty(desc) ? null : TwoLines(descFont, desc, descW);
+                string? descClamped = string.IsNullOrEmpty(desc) ? null : TwoLines(descFont, desc, descW);
                 var tbDesc = ElementBounds.Fixed(16f, curY, descW, PanelH - curY - 10f);
                 if (!string.IsNullOrEmpty(descClamped))
                     comp.AddStaticText(descClamped, descFont, tbDesc);
@@ -200,7 +261,6 @@ namespace PingMe
             t0 = capi.InWorldEllapsedMilliseconds;
         }
 
-        // Жёстко максимум 2 строки по пиксельной ширине, с "…"
         static string TwoLines(CairoFont font, string text, float maxWidth)
         {
             if (string.IsNullOrWhiteSpace(text)) return text;
@@ -210,37 +270,117 @@ namespace PingMe
 
             string[] words = text.Split(' ');
             string line1 = "", line2 = "";
+            bool line1Complete = false;
 
             foreach (var w in words)
             {
-                string candidate = string.IsNullOrEmpty(line1) ? w : (line1 + " " + w);
-                if (font.GetTextExtents(candidate).Width <= maxWidth)
+                if (string.IsNullOrEmpty(w)) continue;
+
+                if (!line1Complete)
                 {
-                    line1 = candidate;
+                    string candidate = string.IsNullOrEmpty(line1) ? w : (line1 + " " + w);
+                    
+                    // Check if single word is too wide for line1
+                    double wWidth = GetTextWidth(font, w);
+                    if (string.IsNullOrEmpty(line1) && wWidth > maxWidth)
+                    {
+                        // Truncate the word itself
+                        string truncated = w;
+                        while (truncated.Length > 0)
+                        {
+                            double testWidth = GetTextWidth(font, truncated + "…");
+                            if (testWidth <= maxWidth) break;
+                            truncated = truncated.Substring(0, truncated.Length - 1);
+                        }
+                        line1 = truncated + "…";
+                        line1Complete = true;
+                        continue;
+                    }
+
+                    double candWidth = GetTextWidth(font, candidate);
+                    if (candWidth <= maxWidth)
+                    {
+                        line1 = candidate;
+                    }
+                    else
+                    {
+                        line1Complete = true;
+                        // This word goes to line2
+                        line2 = w;
+                    }
                 }
                 else
                 {
-                    // слово не влезло в первую строку → идёт во вторую
-                    candidate = string.IsNullOrEmpty(line2) ? w : (line2 + " " + w);
-                    if (font.GetTextExtents(candidate).Width <= maxWidth)
+                    // Working on line2
+                    string candidate = string.IsNullOrEmpty(line2) ? w : (line2 + " " + w);
+                    
+                    double candWidth = GetTextWidth(font, candidate);
+                    if (candWidth <= maxWidth)
                     {
                         line2 = candidate;
                     }
                     else
                     {
-                        // не влезло даже во вторую → обрезаем и ставим …
-                        string cut = w;
-                        while (cut.Length > 0 && font.GetTextExtents(line2 + " " + cut + "…").Width > maxWidth)
+                        // Can't fit, truncate current line2
+                        string remaining = w;
+                        while (remaining.Length > 0)
                         {
-                            cut = cut.Substring(0, cut.Length - 1);
+                            double testWidth = GetTextWidth(font, line2 + " " + remaining + "…");
+                            if (testWidth <= maxWidth) break;
+                            remaining = remaining.Substring(0, remaining.Length - 1);
                         }
-                        line2 = (string.IsNullOrEmpty(line2) ? cut : (line2 + " " + cut)) + "…";
+                        if (remaining.Length > 0)
+                        {
+                            line2 = line2 + " " + remaining + "…";
+                        }
+                        else
+                        {
+                            line2 = line2 + "…";
+                        }
                         break;
                     }
                 }
             }
 
             return string.IsNullOrEmpty(line2) ? line1 : (line1 + "\n" + line2);
+        }
+
+        static double GetTextWidth(CairoFont font, string text)
+        {
+            var method = font.GetType().GetMethod("GetTextExtents");
+            if (method != null)
+            {
+                var extents = method.Invoke(font, new object[] { text });
+                if (extents != null)
+                {
+                    var widthProp = extents.GetType().GetProperty("Width");
+                    if (widthProp != null)
+                    {
+                        var value = widthProp.GetValue(extents);
+                        if (value != null) return Convert.ToDouble(value);
+                    }
+                }
+            }
+            return 0;
+        }
+
+        static double GetTextHeight(CairoFont font, string text)
+        {
+            var method = font.GetType().GetMethod("GetTextExtents");
+            if (method != null)
+            {
+                var extents = method.Invoke(font, new object[] { text });
+                if (extents != null)
+                {
+                    var heightProp = extents.GetType().GetProperty("Height");
+                    if (heightProp != null)
+                    {
+                        var value = heightProp.GetValue(extents);
+                        if (value != null) return Convert.ToDouble(value);
+                    }
+                }
+            }
+            return 0;
         }
 
         float EaseOut(float x) => 1f - (float)Math.Pow(1 - x, 3);
@@ -253,15 +393,19 @@ namespace PingMe
             if (t <= EnterMs)
             {
                 float k = EaseOut((float)(t / EnterMs));
-                root.fixedY = startY + (baseY - startY) * k;
+                root.fixedY = startY + (enterTargetY - startY) * k;
                 root.CalcWorldBounds();
                 return;
             }
 
             if (t <= EnterMs + stayMs)
             {
-                root.fixedY = baseY;
-                root.CalcWorldBounds();
+                if (isAnimating)
+                {
+                    root.fixedY = baseY;
+                    root.CalcWorldBounds();
+                    isAnimating = false;
+                }
                 return;
             }
 
@@ -280,10 +424,20 @@ namespace PingMe
         public void SetBaseY(float newBaseY)
         {
             baseY = newBaseY;
-            if (root != null)
+            
+            double t = capi.InWorldEllapsedMilliseconds - t0;
+            
+            // Only update position if not in enter animation
+            if (t > EnterMs && root != null)
             {
+                enterTargetY = newBaseY;
                 root.fixedY = baseY;
                 root.CalcWorldBounds();
+            }
+            else
+            {
+                // Update target for enter animation
+                enterTargetY = newBaseY;
             }
         }
 

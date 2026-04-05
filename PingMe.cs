@@ -1,4 +1,4 @@
-﻿using Vintagestory.API.Client;
+using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using System;
 using System.Collections.Generic;
@@ -16,11 +16,22 @@ namespace PingMe
         // Options
         public bool SoundEnabled { get; set; } = true;
         public bool SystemNotifications { get; set; } = true;   // show all system chats
+        public bool ItemNotifications { get; set; } = true;    // show item pickup notifications
         public float ToastStaySeconds { get; set; } = 3.8f;     // toast duration
 
         // System notifications pass-through prefixes (always allowed even if SystemNotifications==false)
         public List<string> SystemPassPrefixes { get; set; } =
-            new List<string>();   // пусто по умолчанию
+            new List<string>();
+
+        // Validate config on load
+        public void Validate()
+        {
+            ToastStaySeconds = Math.Max(0.5f, Math.Min(30f, ToastStaySeconds));
+            if (SystemPassPrefixes == null)
+                SystemPassPrefixes = new List<string>();
+            if (Nicknames == null)
+                Nicknames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
     }
 
     public class PingmeService
@@ -52,6 +63,7 @@ namespace PingMe
                 capi.ShowChatMessage(".pingme delete <nick>   — delete a nickname");
                 capi.ShowChatMessage(".pingme sound           — toggle sound on/off");
                 capi.ShowChatMessage(".pingme system          — toggle all system notifications on/off");
+                capi.ShowChatMessage(".pingme items           — toggle item pickup notifications on/off");
                 capi.ShowChatMessage(".pingme time <sec>      — toast duration");
                 capi.ShowChatMessage(".pingme sysprefix list  — list of system-message skip prefixes");
                 capi.ShowChatMessage(".pingme sysprefix add <prefix>   — add a prefix");
@@ -67,7 +79,7 @@ namespace PingMe
                 {
                     if (parts.Length < 3) { capi.ShowChatMessage("[pingme] Provide a nickname: .pingme add <nick>"); return; }
                     var toAdd = parts[2].Trim();
-                    if (toAdd.Length == 0) { capi.ShowChatMessage("[pingme] Nickname is empty."); return; }
+                    if (string.IsNullOrWhiteSpace(toAdd)) { capi.ShowChatMessage("[pingme] Nickname cannot be empty or whitespace."); return; }
                     if (config.Nicknames.Add(toAdd))
                     {
                         capi.StoreModConfig(config, "pingme.json");
@@ -80,7 +92,7 @@ namespace PingMe
                 case "show":
                     capi.ShowChatMessage(
                         config.Nicknames.Count == 0
-                        ? "[pingme] Список пуст."
+                        ? "[pingme] List is empty."
                         : "[pingme] " + string.Join(", ", config.Nicknames.OrderBy(s => s))
                     );
                     break;
@@ -94,9 +106,9 @@ namespace PingMe
                     if (config.Nicknames.Remove(toDel))
                     {
                         capi.StoreModConfig(config, "pingme.json");
-                        capi.ShowChatMessage($"[pingme] Удалён: {toDel}");
+                        capi.ShowChatMessage($"[pingme] Removed: {toDel}");
                     }
-                    else capi.ShowChatMessage($"[pingme] Не найден: {toDel}");
+                    else capi.ShowChatMessage($"[pingme] Not found: {toDel}");
                     break;
                 }
 
@@ -109,14 +121,21 @@ namespace PingMe
                 case "system":
                     config.SystemNotifications = !config.SystemNotifications;
                     capi.StoreModConfig(config, "pingme.json");
-                    capi.ShowChatMessage($"[pingme] System: {(config.SystemNotifications ? "on (all)" : "off (Except for prefix-based ones)")}");
+                    capi.ShowChatMessage($"[pingme] System: {(config.SystemNotifications ? "on (all)" : "off (except prefix-based)")}");
+                    break;
+
+                case "items":
+                case "item":
+                    config.ItemNotifications = !config.ItemNotifications;
+                    capi.StoreModConfig(config, "pingme.json");
+                    capi.ShowChatMessage($"[pingme] Item notifications: {(config.ItemNotifications ? "on" : "off")}");
                     break;
 
                 case "time":
                 {
                     if (parts.Length < 3)
                     {
-                        capi.ShowChatMessage($"[pingme] Сейчас: {config.ToastStaySeconds:0.##} sec. Example: .pingme time 5");
+                        capi.ShowChatMessage($"[pingme] Current: {config.ToastStaySeconds:0.##} sec. Example: .pingme time 5");
                         return;
                     }
                     var raw = parts[2].Trim().Replace(',', '.');
@@ -125,7 +144,7 @@ namespace PingMe
                         secs = Math.Max(0.5f, Math.Min(30f, secs));
                         config.ToastStaySeconds = secs;
                         capi.StoreModConfig(config, "pingme.json");
-                        capi.ShowChatMessage($"[pingme] Showtime: {secs:0.##} сек");
+                        capi.ShowChatMessage($"[pingme] Duration: {secs:0.##} sec");
                     }
                     else
                     {
@@ -149,9 +168,9 @@ namespace PingMe
                     {
                         case "list":
                             if (config.SystemPassPrefixes == null || config.SystemPassPrefixes.Count == 0)
-                                capi.ShowChatMessage("[pingme] prefix: (пусто)");
+                                capi.ShowChatMessage("[pingme] Prefix list: (empty)");
                             else
-                                capi.ShowChatMessage("[pingme] prefix: " + string.Join(", ", config.SystemPassPrefixes));
+                                capi.ShowChatMessage("[pingme] Prefix list: " + string.Join(", ", config.SystemPassPrefixes));
                             break;
 
                         case "add":
@@ -162,7 +181,7 @@ namespace PingMe
                             {
                                 config.SystemPassPrefixes.Add(pfx);
                                 capi.StoreModConfig(config, "pingme.json");
-                                capi.ShowChatMessage($"[pingme] Add prefix: {pfx}");
+                                capi.ShowChatMessage($"[pingme] Added prefix: {pfx}");
                             }
                             else capi.ShowChatMessage($"[pingme] Already exists: {pfx}");
                             break;
@@ -202,7 +221,7 @@ namespace PingMe
                 }
 
                 default:
-                    capi.ShowChatMessage("[pingme] Unknown command. Use: add | show | delete | sound | system | time | sysprefix");
+                    capi.ShowChatMessage("[pingme] Unknown command. Use: add | show | delete | sound | system | items | time | sysprefix");
                     break;
             }
         }
@@ -298,8 +317,8 @@ namespace PingMe
 
         static void ParseAuthorAndBody(string message, out string author, out string body)
         {
-            author = null;
-            body = message ?? "";
+            author = string.Empty;
+            body = message ?? string.Empty;
 
             var m1 = Regex.Match(body, @"^\s*<([^>]+)>\s*(.*)$");
             if (m1.Success) { author = m1.Groups[1].Value.Trim(); body = m1.Groups[2].Value; return; }
