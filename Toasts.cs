@@ -9,7 +9,10 @@ namespace PingMe
     {
         readonly ICoreClientAPI capi;
         readonly PingmeConfig config;
-        readonly Queue<(string title, string desc, string author, bool isChat)> queue = new();
+
+        // Each queued toast carries a "playSound" hint so chat/system toasts beep but
+        // item-pickup toasts stay silent regardless of how many tail-recursive spawns occur.
+        readonly Queue<QueuedToast> queue = new();
         readonly List<ToastHud> active = new();
         const int MaxActive = 3;
 
@@ -19,6 +22,19 @@ namespace PingMe
 
         double lastSoundAtMs = -999999;
 
+        readonly struct QueuedToast
+        {
+            public readonly string Title;
+            public readonly string Desc;
+            public readonly string Author;
+            public readonly bool IsChat;
+            public readonly bool PlaySound;
+            public QueuedToast(string title, string desc, string author, bool isChat, bool playSound)
+            {
+                Title = title; Desc = desc; Author = author; IsChat = isChat; PlaySound = playSound;
+            }
+        }
+
         public ToastManager(ICoreClientAPI capi, PingmeConfig config)
         {
             this.capi = capi ?? throw new ArgumentNullException(nameof(capi));
@@ -27,19 +43,19 @@ namespace PingMe
 
         public void Enqueue(string title, string desc)
         {
-            queue.Enqueue((title, desc, string.Empty, false));
+            queue.Enqueue(new QueuedToast(title, desc, string.Empty, isChat: false, playSound: true));
             TrySpawn();
         }
 
         public void EnqueueItemNotification(string title, string desc)
         {
-            queue.Enqueue((title, desc, string.Empty, false));
-            TrySpawnItemNotification();
+            queue.Enqueue(new QueuedToast(title, desc, string.Empty, isChat: false, playSound: false));
+            TrySpawn();
         }
 
         public void EnqueueChat(string title, string author, string body)
         {
-            queue.Enqueue((title, body ?? "", author, true));
+            queue.Enqueue(new QueuedToast(title, body ?? "", author, isChat: true, playSound: true));
             TrySpawn();
         }
 
@@ -56,8 +72,9 @@ namespace PingMe
         {
             while (active.Count < MaxActive && queue.Count > 0)
             {
-                var (title, desc, author, isChat) = queue.Dequeue();
+                var item = queue.Dequeue();
 
+                // Shift existing toasts down by one slot.
                 for (int i = 0; i < active.Count; i++)
                 {
                     float y = MarginY + (i + 1) * (PanelH + GapY);
@@ -67,7 +84,7 @@ namespace PingMe
                 float myY = MarginY;
                 float stayMs = (config?.ToastStaySeconds > 0 ? config.ToastStaySeconds : 3.8f) * 1000f;
 
-                var hud = new ToastHud(capi, title, desc, myY, author, isChat, stayMs);
+                var hud = new ToastHud(capi, item.Title, item.Desc, myY, item.Author, item.IsChat, stayMs);
                 hud.ClosedCallback = () =>
                 {
                     active.Remove(hud);
@@ -78,37 +95,7 @@ namespace PingMe
                 active.Insert(0, hud);
                 hud.TryOpen();
 
-                if (config?.SoundEnabled == true) TryPlayNotifySound();
-            }
-        }
-
-        void TrySpawnItemNotification()
-        {
-            while (active.Count < MaxActive && queue.Count > 0)
-            {
-                var (title, desc, author, isChat) = queue.Dequeue();
-
-                for (int i = 0; i < active.Count; i++)
-                {
-                    float y = MarginY + (i + 1) * (PanelH + GapY);
-                    active[i].SetBaseY(y);
-                }
-
-                float myY = MarginY;
-                float stayMs = (config?.ToastStaySeconds > 0 ? config.ToastStaySeconds : 3.8f) * 1000f;
-
-                var hud = new ToastHud(capi, title, desc, myY, author, isChat, stayMs);
-                hud.ClosedCallback = () =>
-                {
-                    active.Remove(hud);
-                    Reflow();
-                    TrySpawnItemNotification();
-                };
-
-                active.Insert(0, hud);
-                hud.TryOpen();
-
-                // No sound for item notifications
+                if (item.PlaySound && config?.SoundEnabled == true) TryPlayNotifySound();
             }
         }
 
@@ -166,13 +153,9 @@ namespace PingMe
 
         public void Dispose()
         {
-            // Close all active toasts
             foreach (var toast in active.ToArray())
             {
-                try
-                {
-                    toast.TryClose();
-                }
+                try { toast.TryClose(); }
                 catch { /* no-op */ }
             }
             active.Clear();
@@ -219,13 +202,14 @@ namespace PingMe
             var authorFont = CairoFont.WhiteSmallText(); authorFont.UnscaledFontsize = 18;
             authorFont.Color = new double[] { 1.0, 0.25, 0.25, 1.0 };
 
-            var tW = (float)GetTextWidth(titleFont, title ?? "");
-            var tExtHeight = GetTextHeight(titleFont, title ?? "");
-            float tH = (float)tExtHeight;
+            var tExt = titleFont.GetTextExtents(title ?? "");
+            float tW = (float)tExt.Width;
+            float tH = (float)tExt.Height;
             float titleX = (PanelW - tW) / 2f;
             float titleY = 10f;
             var tbTitle = ElementBounds.Fixed(titleX, titleY, tW + 2f, tH + 2f);
 
+            double savedRadius = GuiStyle.DialogBGRadius;
             GuiStyle.DialogBGRadius = 8;
             var comp = capi.Gui.CreateCompo("project1-toast-" + uid, root)
                 .AddDialogBG(ElementBounds.Fill, false, 0.95f)
@@ -235,8 +219,9 @@ namespace PingMe
 
             if (isChat && !string.IsNullOrEmpty(author))
             {
-                float aW = (float)GetTextWidth(authorFont, author);
-                float aH = (float)GetTextHeight(authorFont, author);
+                var aExt = authorFont.GetTextExtents(author);
+                float aW = (float)aExt.Width;
+                float aH = (float)aExt.Height;
 
                 var tbAuthor = ElementBounds.Fixed(16f, curY, aW + 2f, aH + 2f);
                 comp.AddStaticText(author, authorFont, tbAuthor);
@@ -258,6 +243,7 @@ namespace PingMe
             }
 
             SingleComposer = comp.Compose();
+            GuiStyle.DialogBGRadius = savedRadius;
             t0 = capi.InWorldEllapsedMilliseconds;
         }
 
@@ -279,16 +265,15 @@ namespace PingMe
                 if (!line1Complete)
                 {
                     string candidate = string.IsNullOrEmpty(line1) ? w : (line1 + " " + w);
-                    
-                    // Check if single word is too wide for line1
-                    double wWidth = GetTextWidth(font, w);
+
+                    double wWidth = font.GetTextExtents(w).Width;
                     if (string.IsNullOrEmpty(line1) && wWidth > maxWidth)
                     {
-                        // Truncate the word itself
+                        // Single word too wide for line1 — truncate it.
                         string truncated = w;
                         while (truncated.Length > 0)
                         {
-                            double testWidth = GetTextWidth(font, truncated + "…");
+                            double testWidth = font.GetTextExtents(truncated + "…").Width;
                             if (testWidth <= maxWidth) break;
                             truncated = truncated.Substring(0, truncated.Length - 1);
                         }
@@ -297,7 +282,7 @@ namespace PingMe
                         continue;
                     }
 
-                    double candWidth = GetTextWidth(font, candidate);
+                    double candWidth = font.GetTextExtents(candidate).Width;
                     if (candWidth <= maxWidth)
                     {
                         line1 = candidate;
@@ -305,27 +290,24 @@ namespace PingMe
                     else
                     {
                         line1Complete = true;
-                        // This word goes to line2
                         line2 = w;
                     }
                 }
                 else
                 {
-                    // Working on line2
                     string candidate = string.IsNullOrEmpty(line2) ? w : (line2 + " " + w);
-                    
-                    double candWidth = GetTextWidth(font, candidate);
+
+                    double candWidth = font.GetTextExtents(candidate).Width;
                     if (candWidth <= maxWidth)
                     {
                         line2 = candidate;
                     }
                     else
                     {
-                        // Can't fit, truncate current line2
                         string remaining = w;
                         while (remaining.Length > 0)
                         {
-                            double testWidth = GetTextWidth(font, line2 + " " + remaining + "…");
+                            double testWidth = font.GetTextExtents(line2 + " " + remaining + "…").Width;
                             if (testWidth <= maxWidth) break;
                             remaining = remaining.Substring(0, remaining.Length - 1);
                         }
@@ -343,44 +325,6 @@ namespace PingMe
             }
 
             return string.IsNullOrEmpty(line2) ? line1 : (line1 + "\n" + line2);
-        }
-
-        static double GetTextWidth(CairoFont font, string text)
-        {
-            var method = font.GetType().GetMethod("GetTextExtents");
-            if (method != null)
-            {
-                var extents = method.Invoke(font, new object[] { text });
-                if (extents != null)
-                {
-                    var widthProp = extents.GetType().GetProperty("Width");
-                    if (widthProp != null)
-                    {
-                        var value = widthProp.GetValue(extents);
-                        if (value != null) return Convert.ToDouble(value);
-                    }
-                }
-            }
-            return 0;
-        }
-
-        static double GetTextHeight(CairoFont font, string text)
-        {
-            var method = font.GetType().GetMethod("GetTextExtents");
-            if (method != null)
-            {
-                var extents = method.Invoke(font, new object[] { text });
-                if (extents != null)
-                {
-                    var heightProp = extents.GetType().GetProperty("Height");
-                    if (heightProp != null)
-                    {
-                        var value = heightProp.GetValue(extents);
-                        if (value != null) return Convert.ToDouble(value);
-                    }
-                }
-            }
-            return 0;
         }
 
         float EaseOut(float x) => 1f - (float)Math.Pow(1 - x, 3);
@@ -424,10 +368,9 @@ namespace PingMe
         public void SetBaseY(float newBaseY)
         {
             baseY = newBaseY;
-            
+
             double t = capi.InWorldEllapsedMilliseconds - t0;
-            
-            // Only update position if not in enter animation
+
             if (t > EnterMs && root != null)
             {
                 enterTargetY = newBaseY;
@@ -436,7 +379,6 @@ namespace PingMe
             }
             else
             {
-                // Update target for enter animation
                 enterTargetY = newBaseY;
             }
         }

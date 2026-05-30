@@ -23,14 +23,27 @@ namespace PingMe
         public List<string> SystemPassPrefixes { get; set; } =
             new List<string>();
 
+        // System notifications block prefixes (always suppressed, even if SystemNotifications==true)
+        public List<string> SystemBlockPrefixes { get; set; } =
+            new List<string>();
+
+        // Player names whose chat messages must NEVER trigger a mention ping,
+        // even if those messages contain one of your tracked nicknames.
+        public HashSet<string> IgnoredAuthors { get; set; } =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         // Validate config on load
         public void Validate()
         {
             ToastStaySeconds = Math.Max(0.5f, Math.Min(30f, ToastStaySeconds));
             if (SystemPassPrefixes == null)
                 SystemPassPrefixes = new List<string>();
+            if (SystemBlockPrefixes == null)
+                SystemBlockPrefixes = new List<string>();
             if (Nicknames == null)
                 Nicknames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (IgnoredAuthors == null)
+                IgnoredAuthors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
     }
 
@@ -40,12 +53,17 @@ namespace PingMe
         readonly ToastManager toasts;
         readonly PingmeConfig config;
 
+        // Callback supplied by the mod system to open the settings dialog.
+        public Action? OpenSettings { get; set; }
+
         public PingmeService(ICoreClientAPI capi, ToastManager toasts, PingmeConfig config)
         {
             this.capi = capi;
             this.toasts = toasts;
             this.config = config;
         }
+
+        public void SaveConfig() => capi.StoreModConfig(config, "pingme.json");
 
         public void OnSendChatMessage(int groupId, ref string message, ref EnumHandling handled)
         {
@@ -58,6 +76,7 @@ namespace PingMe
             if (parts.Length == 1)
             {
                 capi.ShowChatMessage("[pingme] Commands:");
+                capi.ShowChatMessage(".pingme open            — open the settings window");
                 capi.ShowChatMessage(".pingme add <nick>      — add a nickname");
                 capi.ShowChatMessage(".pingme show            — show the nickname list");
                 capi.ShowChatMessage(".pingme delete <nick>   — delete a nickname");
@@ -65,16 +84,22 @@ namespace PingMe
                 capi.ShowChatMessage(".pingme system          — toggle all system notifications on/off");
                 capi.ShowChatMessage(".pingme items           — toggle item pickup notifications on/off");
                 capi.ShowChatMessage(".pingme time <sec>      — toast duration");
-                capi.ShowChatMessage(".pingme sysprefix list  — list of system-message skip prefixes");
-                capi.ShowChatMessage(".pingme sysprefix add <prefix>   — add a prefix");
-                capi.ShowChatMessage(".pingme sysprefix del <prefix>   — delete a prefix");
-                capi.ShowChatMessage(".pingme sysprefix clear         — clear the list");
+                capi.ShowChatMessage(".pingme pass <list|add <p>|del <p>|clear>   — whitelist prefixes (shown even if system off)");
+                capi.ShowChatMessage(".pingme block <list|add <p>|del <p>|clear>  — blacklist prefixes (always suppressed)");
+                capi.ShowChatMessage(".pingme ignore <list|add <name>|del <name>|clear>  — chat from these players never pings");
                 return;
             }
 
             var cmd = parts[1].ToLowerInvariant();
             switch (cmd)
             {
+                case "open":
+                case "gui":
+                case "settings":
+                    if (OpenSettings != null) OpenSettings();
+                    else capi.ShowChatMessage("[pingme] Settings dialog is not available.");
+                    break;
+
                 case "add":
                 {
                     if (parts.Length < 3) { capi.ShowChatMessage("[pingme] Provide a nickname: .pingme add <nick>"); return; }
@@ -153,75 +178,131 @@ namespace PingMe
                     break;
                 }
 
-                case "sysprefix":
+                case "pass":
+                case "sysprefix": // legacy alias
                 case "sp":
-                {
-                    if (parts.Length < 3)
-                    {
-                        capi.ShowChatMessage("[pingme] Usage: .pingme sysprefix <list|add <p>|del <p>|clear>");
-                        return;
-                    }
-                    var rest = parts[2];
-                    var subparts = rest.Split(new[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
-                    var sub = subparts[0].ToLowerInvariant();
-                    switch (sub)
-                    {
-                        case "list":
-                            if (config.SystemPassPrefixes == null || config.SystemPassPrefixes.Count == 0)
-                                capi.ShowChatMessage("[pingme] Prefix list: (empty)");
-                            else
-                                capi.ShowChatMessage("[pingme] Prefix list: " + string.Join(", ", config.SystemPassPrefixes));
-                            break;
-
-                        case "add":
-                            if (subparts.Length < 2) { capi.ShowChatMessage("[pingme] .pingme sysprefix add <prefix>"); break; }
-                            var pfx = subparts[1].Trim();
-                            if (string.IsNullOrEmpty(pfx)) { capi.ShowChatMessage("[pingme] Empty prefix."); break; }
-                            if (!config.SystemPassPrefixes.Any(x => x.Equals(pfx, StringComparison.OrdinalIgnoreCase)))
-                            {
-                                config.SystemPassPrefixes.Add(pfx);
-                                capi.StoreModConfig(config, "pingme.json");
-                                capi.ShowChatMessage($"[pingme] Added prefix: {pfx}");
-                            }
-                            else capi.ShowChatMessage($"[pingme] Already exists: {pfx}");
-                            break;
-
-                        case "del":
-                        case "remove":
-                            if (subparts.Length < 2) { capi.ShowChatMessage("[pingme] .pingme sysprefix del <prefix>"); break; }
-                            var del = subparts[1].Trim();
-                            var removed = false;
-                            for (int i = config.SystemPassPrefixes.Count - 1; i >= 0; i--)
-                            {
-                                if (config.SystemPassPrefixes[i].Equals(del, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    config.SystemPassPrefixes.RemoveAt(i);
-                                    removed = true;
-                                }
-                            }
-                            if (removed)
-                            {
-                                capi.StoreModConfig(config, "pingme.json");
-                                capi.ShowChatMessage($"[pingme] Prefix removed: {del}");
-                            }
-                            else capi.ShowChatMessage($"[pingme] Not found: {del}");
-                            break;
-
-                        case "clear":
-                            config.SystemPassPrefixes.Clear();
-                            capi.StoreModConfig(config, "pingme.json");
-                            capi.ShowChatMessage("[pingme] Prefix list cleared.");
-                            break;
-
-                        default:
-                            capi.ShowChatMessage("[pingme] Unknown. Use: list | add | del | clear");
-                            break;
-                    }
+                    HandlePrefixCommand(parts, config.SystemPassPrefixes, "pass");
                     break;
-                }
+
+                case "block":
+                    HandlePrefixCommand(parts, config.SystemBlockPrefixes, "block");
+                    break;
+
+                case "ignore":
+                case "mute":
+                    HandleIgnoreCommand(parts);
+                    break;
 
                 default:
-                    capi.ShowChatMessage("[pingme] Unknown command. Use: add | show | delete | sound | system | items | time | sysprefix");
+                    capi.ShowChatMessage("[pingme] Unknown command. Use: open | add | show | delete | sound | system | items | time | pass | block | ignore");
+                    break;
+            }
+        }
+
+        void HandleIgnoreCommand(string[] parts)
+        {
+            if (parts.Length < 3)
+            {
+                capi.ShowChatMessage("[pingme] Usage: .pingme ignore <list|add <name>|del <name>|clear>");
+                return;
+            }
+            var subparts = parts[2].Split(new[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
+            var sub = subparts[0].ToLowerInvariant();
+            switch (sub)
+            {
+                case "list":
+                    capi.ShowChatMessage(config.IgnoredAuthors.Count == 0
+                        ? "[pingme] ignore: (empty)"
+                        : "[pingme] ignore: " + string.Join(", ", config.IgnoredAuthors.OrderBy(s => s)));
+                    break;
+
+                case "add":
+                    if (subparts.Length < 2) { capi.ShowChatMessage("[pingme] .pingme ignore add <name>"); break; }
+                    var name = subparts[1].Trim();
+                    if (string.IsNullOrEmpty(name)) { capi.ShowChatMessage("[pingme] Empty name."); break; }
+                    if (config.IgnoredAuthors.Add(name))
+                    {
+                        SaveConfig();
+                        capi.ShowChatMessage($"[pingme] ignore: added \"{name}\"");
+                    }
+                    else capi.ShowChatMessage($"[pingme] Already ignored: {name}");
+                    break;
+
+                case "del":
+                case "remove":
+                    if (subparts.Length < 2) { capi.ShowChatMessage("[pingme] .pingme ignore del <name>"); break; }
+                    var rn = subparts[1].Trim();
+                    if (config.IgnoredAuthors.Remove(rn))
+                    {
+                        SaveConfig();
+                        capi.ShowChatMessage($"[pingme] ignore: removed \"{rn}\"");
+                    }
+                    else capi.ShowChatMessage($"[pingme] Not in ignore list: {rn}");
+                    break;
+
+                case "clear":
+                    config.IgnoredAuthors.Clear();
+                    SaveConfig();
+                    capi.ShowChatMessage("[pingme] ignore: cleared");
+                    break;
+
+                default:
+                    capi.ShowChatMessage("[pingme] Unknown. Use: list | add | del | clear");
+                    break;
+            }
+        }
+
+        void HandlePrefixCommand(string[] parts, List<string> target, string label)
+        {
+            if (parts.Length < 3)
+            {
+                capi.ShowChatMessage($"[pingme] Usage: .pingme {label} <list|add <p>|del <p>|clear>");
+                return;
+            }
+            var subparts = parts[2].Split(new[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
+            var sub = subparts[0].ToLowerInvariant();
+            switch (sub)
+            {
+                case "list":
+                    capi.ShowChatMessage(target.Count == 0
+                        ? $"[pingme] {label}: (empty)"
+                        : $"[pingme] {label}: " + string.Join(", ", target));
+                    break;
+
+                case "add":
+                    if (subparts.Length < 2) { capi.ShowChatMessage($"[pingme] .pingme {label} add <prefix>"); break; }
+                    var pfx = subparts[1].Trim();
+                    if (string.IsNullOrEmpty(pfx)) { capi.ShowChatMessage("[pingme] Empty prefix."); break; }
+                    if (!target.Any(x => x.Equals(pfx, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        target.Add(pfx);
+                        SaveConfig();
+                        capi.ShowChatMessage($"[pingme] {label}: added \"{pfx}\"");
+                    }
+                    else capi.ShowChatMessage($"[pingme] Already exists: {pfx}");
+                    break;
+
+                case "del":
+                case "remove":
+                    if (subparts.Length < 2) { capi.ShowChatMessage($"[pingme] .pingme {label} del <prefix>"); break; }
+                    var del = subparts[1].Trim();
+                    int removed = target.RemoveAll(x => x.Equals(del, StringComparison.OrdinalIgnoreCase));
+                    if (removed > 0)
+                    {
+                        SaveConfig();
+                        capi.ShowChatMessage($"[pingme] {label}: removed \"{del}\"");
+                    }
+                    else capi.ShowChatMessage($"[pingme] Not found: {del}");
+                    break;
+
+                case "clear":
+                    target.Clear();
+                    SaveConfig();
+                    capi.ShowChatMessage($"[pingme] {label}: cleared");
+                    break;
+
+                default:
+                    capi.ShowChatMessage("[pingme] Unknown. Use: list | add | del | clear");
                     break;
             }
         }
@@ -236,16 +317,35 @@ namespace PingMe
                 clean = OneLine(clean);
                 clean = Trunc100(clean);
 
+                // Route by chat type.
+                //   Notification               → system message (block/pass/master toggle)
+                //   OthersMessage/OwnMessage   → chat → nickname match
+                //   Everything else (CommandSuccess/CommandError/AllGroups/GroupInvite/
+                //                    JoinLeave/Macro)
+                //     → only show if user explicitly whitelisted it via a pass prefix.
+                //     This stops e.g. "Player X has left" from triggering a ping just
+                //     because "Player X" happens to be in the nickname list.
                 if (chattype == EnumChatType.Notification)
                 {
+                    if (StartsWithAny(clean, config.SystemBlockPrefixes)) return;
+
                     bool passByPrefix = StartsWithAny(clean, config.SystemPassPrefixes);
                     if (!config.SystemNotifications && !passByPrefix) return;
 
-                    var title = GroupTitle(groupId);
-                    toasts.Enqueue(title, clean);
+                    toasts.Enqueue(GroupTitle(groupId), clean);
                     return;
                 }
 
+                if (chattype != EnumChatType.OthersMessage && chattype != EnumChatType.OwnMessage)
+                {
+                    // Non-chat, non-Notification types: only emit on explicit whitelist.
+                    if (StartsWithAny(clean, config.SystemBlockPrefixes)) return;
+                    if (StartsWithAny(clean, config.SystemPassPrefixes))
+                        toasts.Enqueue(GroupTitle(groupId), clean);
+                    return;
+                }
+
+                // Chat-style message — match nicknames.
                 if (!ContainsAnyNicknameWordBounded(clean)) return;
 
                 ParseAuthorAndBody(clean, out string author, out string body);
@@ -253,6 +353,8 @@ namespace PingMe
                 var myName = capi?.World?.Player?.PlayerName;
                 if (!string.IsNullOrEmpty(author) && !string.IsNullOrEmpty(myName) &&
                     author.Equals(myName, StringComparison.OrdinalIgnoreCase)) return;
+
+                if (!string.IsNullOrEmpty(author) && config.IgnoredAuthors.Contains(author)) return;
 
                 if (!string.IsNullOrEmpty(author)) author += ":";
 
@@ -296,23 +398,36 @@ namespace PingMe
             return false;
         }
 
+        // Cache compiled regex per nickname to avoid recompilation on every message
+        readonly Dictionary<string, Regex> nicknameRegexCache = new Dictionary<string, Regex>(StringComparer.OrdinalIgnoreCase);
+
         bool ContainsAnyNicknameWordBounded(string message)
         {
             if (config.Nicknames == null || config.Nicknames.Count == 0) return false;
 
-            foreach (var nick in config.Nicknames.OrderByDescending(n => n.Length))
+            // Rebuild cache if nicknames changed
+            if (nicknameRegexCache.Count != config.Nicknames.Count
+                || !config.Nicknames.All(n => nicknameRegexCache.ContainsKey(n)))
             {
-                if (string.IsNullOrWhiteSpace(nick)) continue;
-                if (ContainsWordLike(message, nick)) return true;
+                RebuildNicknameCache();
+            }
+
+            foreach (var kvp in nicknameRegexCache)
+            {
+                if (kvp.Value.IsMatch(message)) return true;
             }
             return false;
         }
 
-        static bool ContainsWordLike(string text, string needle)
+        void RebuildNicknameCache()
         {
-            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(needle)) return false;
-            var pattern = $@"(?<![\p{{L}}\p{{N}}_]){Regex.Escape(needle)}(?![\p{{L}}\p{{N}}_])";
-            return Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            nicknameRegexCache.Clear();
+            foreach (var nick in config.Nicknames)
+            {
+                if (string.IsNullOrWhiteSpace(nick)) continue;
+                var pattern = $@"(?<![\p{{L}}\p{{N}}_]){Regex.Escape(nick)}(?![\p{{L}}\p{{N}}_])";
+                nicknameRegexCache[nick] = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+            }
         }
 
         static void ParseAuthorAndBody(string message, out string author, out string body)

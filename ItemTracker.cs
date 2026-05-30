@@ -17,7 +17,8 @@ namespace PingMe
 
         readonly Dictionary<string, ItemSnapshot> previousSlots = new Dictionary<string, ItemSnapshot>();
         readonly Dictionary<string, int> pendingItems = new Dictionary<string, int>();
-        
+        readonly HashSet<string> subscribedInventories = new HashSet<string>();
+
         const float AggregationWindowMs = 2500f; // 2.5 seconds to aggregate items
         const float DebounceMs = 350f; // 350ms debounce - needs to be long enough to capture both halves of a swap
         double lastChangeMs = 0;
@@ -40,6 +41,31 @@ namespace PingMe
             }
         }
 
+        /// <summary>
+        /// Returns true if this inventory belongs to the player (hotbar, backpack, crafting),
+        /// not an external container (chest, barrel, etc.)
+        /// </summary>
+        static bool IsPlayerInventory(IInventory inventory)
+        {
+            if (inventory == null) return false;
+            string id = inventory.InventoryID;
+            if (string.IsNullOrEmpty(id)) return false;
+
+            // Player-owned inventories we want to follow.
+            //   hotbar-/backpack-      — what the player carries
+            //   character-             — equipped armor/clothing (so equip/unequip
+            //                            cancels out across totals and does NOT
+            //                            register as a fake "pickup")
+            //   creative-              — creative inventory
+            // craftinggrid- is intentionally NOT followed. The grid generates an
+            // output preview item without a corresponding source decrement, which
+            // would otherwise show up as a phantom pickup notification.
+            return id.StartsWith("hotbar-", StringComparison.Ordinal)
+                || id.StartsWith("backpack-", StringComparison.Ordinal)
+                || id.StartsWith("character-", StringComparison.Ordinal)
+                || id.StartsWith("creative-", StringComparison.Ordinal);
+        }
+
         public ItemTracker(ICoreClientAPI capi, ToastManager toasts, PingmeConfig config)
         {
             this.capi = capi;
@@ -50,7 +76,7 @@ namespace PingMe
         public void Start()
         {
             if (isTracking) return;
-            
+
             try
             {
                 var player = capi.World?.Player;
@@ -60,28 +86,33 @@ namespace PingMe
                 if (inv == null) return;
 
                 isTracking = true;
-                
+
                 // Wait for everything to load, then capture snapshot and subscribe
                 capi.Event.RegisterCallback((dt) =>
                 {
                     // First capture the initial state
                     CaptureSnapshot();
-                    
-                    // Then subscribe to changes
-                    foreach (var inventory in inv.Inventories.Values)
-                    {
-                        if (inventory != null)
-                        {
-                            inventory.SlotModified += OnSlotModified;
-                        }
-                    }
-                    
+
+                    // Subscribe only to player's own inventories
+                    SubscribeToPlayerInventories(inv);
+
                     isInitialized = true;
                 }, 1000);
             }
             catch (Exception ex)
             {
                 capi.Logger.Error($"[PingMe] Failed to start ItemTracker: {ex}");
+            }
+        }
+
+        void SubscribeToPlayerInventories(IPlayerInventoryManager inv)
+        {
+            foreach (var inventory in inv.Inventories.Values)
+            {
+                if (inventory != null && IsPlayerInventory(inventory) && subscribedInventories.Add(inventory.InventoryID))
+                {
+                    inventory.SlotModified += OnSlotModified;
+                }
             }
         }
 
@@ -99,13 +130,14 @@ namespace PingMe
                     {
                         foreach (var inventory in inv.Inventories.Values)
                         {
-                            if (inventory != null)
+                            if (inventory != null && subscribedInventories.Contains(inventory.InventoryID))
                             {
                                 inventory.SlotModified -= OnSlotModified;
                             }
                         }
                     }
                 }
+                subscribedInventories.Clear();
 
                 if (aggregationCallbackId.HasValue)
                 {
@@ -142,33 +174,8 @@ namespace PingMe
                 var inv = player.InventoryManager;
                 if (inv == null) return;
 
-                // Find which inventory this slot belongs to
-                ItemSlot? slot = null;
-                IInventory? targetInventory = null;
-
-                foreach (var inventory in inv.Inventories.Values)
-                {
-                    if (inventory != null && slotId >= 0 && slotId < inventory.Count)
-                    {
-                        var testSlot = inventory[slotId];
-                        string testKey = $"{inventory.InventoryID}:{slotId}";
-                        if (testSlot != null && (testSlot.Itemstack != null || previousSlots.ContainsKey(testKey)))
-                        {
-                            slot = testSlot;
-                            targetInventory = inventory;
-                            break;
-                        }
-                    }
-                }
-
-                if (slot == null || targetInventory == null) return;
-
-                // Ignore character/equipment inventory changes
-                string invId = targetInventory.InventoryID;
-                if (invId.Contains("character") || invId.Contains("outfit"))
-                {
-                    return;
-                }
+                // Pick up any new player inventories (e.g. extra backpacks added after startup)
+                SubscribeToPlayerInventories(inv);
 
                 // Use debouncing: when moving items, SlotModified fires twice quickly
                 // We delay checking until moves settle
@@ -225,10 +232,9 @@ namespace PingMe
                 foreach (var inventory in inv.Inventories.Values)
                 {
                     if (inventory == null) continue;
-                    
-                    // Skip equipment inventories (same as CaptureSnapshot)
-                    string checkInvId = inventory.InventoryID;
-                    if (checkInvId.Contains("character") || checkInvId.Contains("outfit"))
+
+                    // Only track player's own inventories, not containers
+                    if (!IsPlayerInventory(inventory))
                         continue;
 
                     for (int i = 0; i < inventory.Count; i++)
@@ -344,7 +350,7 @@ namespace PingMe
                 string notification = string.Join("\n", lines);
                 
                 // Show toast without sound
-                toasts.EnqueueItemNotification("Received items:", notification);
+                toasts.EnqueueItemNotification("Received items", notification);
 
                 pendingItems.Clear();
             }
@@ -396,9 +402,8 @@ namespace PingMe
                 {
                     if (inventory == null) continue;
 
-                    // Ignore equipment inventories
-                    string invId = inventory.InventoryID;
-                    if (invId.Contains("character") || invId.Contains("outfit"))
+                    // Only track player's own inventories
+                    if (!IsPlayerInventory(inventory))
                         continue;
 
                     for (int i = 0; i < inventory.Count; i++)
